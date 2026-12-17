@@ -239,7 +239,7 @@ pub type StoffelSendCallback = Option<extern "C" fn(result: c_int, user_data: *m
 #[unsafe(no_mangle)]
 pub extern "C" fn stoffelnet_runtime_new() -> StoffelRuntimeHandle {
     match RuntimeHandle::new() {
-        Ok(handle) => Box::into_raw(Box::new(handle)) as StoffelRuntimeHandle,
+        Ok(handle) => Arc::into_raw(Arc::new(handle)) as StoffelRuntimeHandle,
         Err(e) => {
             set_last_error(e);
             std::ptr::null_mut()
@@ -256,12 +256,13 @@ pub extern "C" fn stoffelnet_runtime_new() -> StoffelRuntimeHandle {
 /// # Safety
 ///
 /// The handle must not be used after this function is called.
-/// Any async operations using this runtime should be cancelled first.
+/// Release the caller's reference exactly once, after all calls using this
+/// raw handle have returned. Managers retain their own runtime references.
 #[unsafe(no_mangle)]
 pub extern "C" fn stoffelnet_runtime_destroy(runtime: StoffelRuntimeHandle) {
     if !runtime.is_null() {
         unsafe {
-            let _ = Box::from_raw(runtime as *mut RuntimeHandle);
+            drop(Arc::from_raw(runtime as *const RuntimeHandle));
         }
     }
 }
@@ -448,7 +449,7 @@ pub extern "C" fn stoffelnet_node_party_id(node: StoffelNodeHandle) -> u64 {
 ///
 /// # Safety
 ///
-/// - The runtime handle must be valid
+/// - Keep the runtime handle valid until this call returns.
 /// - The bind_address must be a valid null-terminated C string
 /// - The returned handle must be freed with `stoffelnet_manager_destroy`
 #[unsafe(no_mangle)]
@@ -500,16 +501,13 @@ pub extern "C" fn stoffelnet_manager_new(
         return std::ptr::null_mut();
     }
 
-    // Wrap in Arc for thread-safe sharing
-    let runtime_arc = unsafe {
-        // Create a new Arc from the raw pointer
-        // We need to be careful here - we're creating a new Arc that doesn't own the data
-        // This is safe because we're using the runtime reference, not taking ownership
-        Arc::from_raw(runtime as *const RuntimeHandle)
+    // The caller retains the reference returned by runtime_new. Acquire a
+    // separate strong reference for each successfully constructed manager.
+    let runtime_arc_clone = unsafe {
+        let ptr = runtime as *const RuntimeHandle;
+        Arc::increment_strong_count(ptr);
+        Arc::from_raw(ptr)
     };
-    // Immediately forget the Arc to prevent double-free
-    let runtime_arc_clone = Arc::clone(&runtime_arc);
-    std::mem::forget(runtime_arc);
 
     let handle = NetworkManagerHandle {
         manager: Arc::new(Mutex::new(manager)),
@@ -544,7 +542,8 @@ pub extern "C" fn stoffelnet_manager_destroy(manager: StoffelNetworkManagerHandl
 ///
 /// * `manager` - Handle to the network manager
 /// * `address` - The network address of the node (null-terminated string)
-/// * `party_id` - The party ID of the node
+/// * `party_id` - The party ID of the node. In authenticated TLS mode this must
+///   be the transport ID derived from the peer's allowlisted certificate key.
 ///
 /// # Returns
 ///
@@ -597,17 +596,17 @@ pub extern "C" fn stoffelnet_manager_add_node(
     STOFFELNET_OK
 }
 
-/// Adds a DER-encoded SubjectPublicKeyInfo key to the certificate public key allowlist.
+/// Adds a DER-encoded SubjectPublicKeyInfo key to the MPC server allowlist.
 ///
-/// When at least one key is configured, connections whose peer certificate public key
-/// is not in the allowlist are rejected.
+/// In authenticated TLS mode, a peer negotiating `server-protocol` is accepted
+/// only if its certificate public key is in this allowlist.
 ///
 /// # Safety
 ///
 /// - The manager handle must be valid
 /// - key must point to at least key_len bytes
 #[unsafe(no_mangle)]
-pub extern "C" fn stoffelnet_manager_add_allowed_certificate_public_key(
+pub extern "C" fn stoffelnet_manager_add_allowed_server_certificate_public_key(
     manager: StoffelNetworkManagerHandle,
     key: *const u8,
     key_len: usize,
@@ -627,19 +626,58 @@ pub extern "C" fn stoffelnet_manager_add_allowed_certificate_public_key(
 
     handle.runtime.block_on(async {
         let mut manager = handle.manager.lock().await;
-        manager.add_allowed_certificate_public_key(NodePublicKey(key_bytes));
+        manager.add_allowed_server_certificate_public_key(NodePublicKey(key_bytes));
     });
 
     STOFFELNET_OK
 }
 
-/// Clears the certificate public key allowlist, disabling this check.
+/// Adds a DER-encoded SubjectPublicKeyInfo key to the external client allowlist.
+///
+/// In authenticated TLS mode, a peer negotiating `client-protocol` is accepted
+/// only if its certificate public key is in this allowlist.
+///
+/// # Safety
+///
+/// - The manager handle must be valid
+/// - key must point to at least key_len bytes
+#[unsafe(no_mangle)]
+pub extern "C" fn stoffelnet_manager_add_allowed_client_certificate_public_key(
+    manager: StoffelNetworkManagerHandle,
+    key: *const u8,
+    key_len: usize,
+) -> c_int {
+    if manager.is_null() {
+        set_last_error("Null manager handle");
+        return STOFFELNET_ERR_NULL_POINTER;
+    }
+
+    if key.is_null() || key_len == 0 {
+        set_last_error("Null or empty certificate public key");
+        return STOFFELNET_ERR_NULL_POINTER;
+    }
+
+    let key_bytes = unsafe { std::slice::from_raw_parts(key, key_len).to_vec() };
+    let handle = unsafe { &*(manager as *const NetworkManagerHandle) };
+
+    handle.runtime.block_on(async {
+        let mut manager = handle.manager.lock().await;
+        manager.add_allowed_client_certificate_public_key(NodePublicKey(key_bytes));
+    });
+
+    STOFFELNET_OK
+}
+
+/// Clears the MPC server certificate public key allowlist.
+///
+/// In authenticated TLS mode, an empty server allowlist rejects every peer
+/// negotiating `server-protocol`.
 ///
 /// # Safety
 ///
 /// The manager handle must be valid.
 #[unsafe(no_mangle)]
-pub extern "C" fn stoffelnet_manager_clear_allowed_certificate_public_keys(
+pub extern "C" fn stoffelnet_manager_clear_allowed_server_certificate_public_keys(
     manager: StoffelNetworkManagerHandle,
 ) -> c_int {
     if manager.is_null() {
@@ -650,7 +688,33 @@ pub extern "C" fn stoffelnet_manager_clear_allowed_certificate_public_keys(
     let handle = unsafe { &*(manager as *const NetworkManagerHandle) };
     handle.runtime.block_on(async {
         let mut manager = handle.manager.lock().await;
-        manager.clear_allowed_certificate_public_keys();
+        manager.clear_allowed_server_certificate_public_keys();
+    });
+
+    STOFFELNET_OK
+}
+
+/// Clears the external client certificate public key allowlist.
+///
+/// In authenticated TLS mode, an empty client allowlist rejects every peer
+/// negotiating `client-protocol`.
+///
+/// # Safety
+///
+/// The manager handle must be valid.
+#[unsafe(no_mangle)]
+pub extern "C" fn stoffelnet_manager_clear_allowed_client_certificate_public_keys(
+    manager: StoffelNetworkManagerHandle,
+) -> c_int {
+    if manager.is_null() {
+        set_last_error("Null manager handle");
+        return STOFFELNET_ERR_NULL_POINTER;
+    }
+
+    let handle = unsafe { &*(manager as *const NetworkManagerHandle) };
+    handle.runtime.block_on(async {
+        let mut manager = handle.manager.lock().await;
+        manager.clear_allowed_client_certificate_public_keys();
     });
 
     STOFFELNET_OK
@@ -661,7 +725,8 @@ pub extern "C" fn stoffelnet_manager_clear_allowed_certificate_public_keys(
 /// # Arguments
 ///
 /// * `manager` - Handle to the network manager
-/// * `party_id` - The party ID to connect to
+/// * `party_id` - The transport ID derived from the target's allowlisted
+///   certificate public key when authenticated TLS is enabled
 ///
 /// # Returns
 ///
@@ -693,7 +758,11 @@ pub extern "C" fn stoffelnet_manager_connect_to_party(
             .map(|n| n.address());
 
         match node_addr {
-            Some(addr) => manager.connect_as_server(addr).await,
+            Some(addr) => {
+                manager
+                    .connect_as_server_with_expected_peer_id(addr, party_id as PartyId)
+                    .await
+            }
             None => Err(format!("Party {} not found", party_id)),
         }
     });
@@ -712,7 +781,8 @@ pub extern "C" fn stoffelnet_manager_connect_to_party(
 /// # Arguments
 ///
 /// * `manager` - Handle to the network manager
-/// * `party_id` - The party ID to connect to
+/// * `party_id` - The transport ID derived from the target's allowlisted
+///   certificate public key when authenticated TLS is enabled
 /// * `callback` - Callback function to invoke when connection completes
 /// * `user_data` - User data to pass to the callback
 ///
@@ -755,7 +825,11 @@ pub extern "C" fn stoffelnet_manager_connect_to_party_async(
                 .map(|n| n.address());
 
             match node_addr {
-                Some(addr) => manager.connect_as_server(addr).await,
+                Some(addr) => {
+                    manager
+                        .connect_as_server_with_expected_peer_id(addr, party_id as PartyId)
+                        .await
+                }
                 None => Err(format!("Party {} not found", party_id)),
             }
         };
@@ -1655,6 +1729,25 @@ mod tests {
         assert!(!runtime.is_null());
 
         stoffelnet_runtime_destroy(runtime);
+    }
+
+    #[test]
+    fn managers_retain_runtime_after_caller_releases_handle() {
+        let runtime = stoffelnet_runtime_new();
+        assert!(!runtime.is_null());
+        let addr = CString::new("127.0.0.1:0").unwrap();
+        let first = stoffelnet_manager_new(runtime, addr.as_ptr(), 1);
+        let second = stoffelnet_manager_new(runtime, addr.as_ptr(), 2);
+        assert!(!first.is_null() && !second.is_null());
+        let owner = unsafe { &*(second as *const NetworkManagerHandle) };
+        let weak = Arc::downgrade(&owner.runtime);
+        assert_eq!(weak.strong_count(), 3);
+        stoffelnet_runtime_destroy(runtime);
+        stoffelnet_manager_destroy(first);
+        assert_eq!(weak.strong_count(), 1);
+        assert_eq!(owner.runtime.block_on(async { 42 }), 42);
+        stoffelnet_manager_destroy(second);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

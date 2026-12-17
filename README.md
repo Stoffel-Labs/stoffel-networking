@@ -95,7 +95,7 @@ When `expected_parties` or `expected_clients` is configured, send paths are tran
 | `timeout_ms` | `30000` | Connection and stream setup timeout in milliseconds |
 | `idle_timeout_ms` | `300000` | QUIC idle timeout in milliseconds |
 | `max_retries` | `3` | Maximum connection retry attempts |
-| `use_tls` | `true` | Enable TLS and peer certificate handling |
+| `peer_authentication` | `PeerAuthenticationMode::Required` | Require role-specific certificate authorization. `DangerouslyDisabledForDevelopment` is an explicit local-development escape hatch; QUIC remains encrypted |
 | `enable_nat_traversal` | `false` | Enable ICE/STUN NAT traversal helpers |
 | `stun_servers` | `[]` | STUN server socket addresses for reflexive address discovery |
 | `enable_hole_punching` | `true` | Enable coordinated UDP hole punching when NAT traversal is used |
@@ -104,6 +104,17 @@ When `expected_parties` or `expected_clients` is configured, send paths are tran
 | `expected_parties` | `None` | Optional number of MPC parties required before send/broadcast proceeds |
 | `expected_clients` | `None` | Optional number of clients required before send-to-client proceeds |
 | `consensus_timeout_ms` | `60000` | Readiness/ordering consensus timeout in milliseconds |
+
+Unauthenticated peer discovery requires an intentionally conspicuous opt-in:
+
+```rust
+use stoffelnet::transports::quic::{PeerAuthenticationMode, QuicNetworkConfig};
+
+let development_config = QuicNetworkConfig {
+    peer_authentication: PeerAuthenticationMode::DangerouslyDisabledForDevelopment,
+    ..Default::default()
+};
+```
 
 ### NAT traversal
 
@@ -122,7 +133,18 @@ let manager = QuicNetworkManager::with_config(config);
 
 By default, a manager generates ephemeral self-signed certificate material on first use. Runtimes that need stable authenticated transport identities can install certificate/key DER before `listen` or `connect` with `set_local_certificate_der`.
 
-Certificate public-key allowlisting is available through `set_allowed_certificate_public_keys`, `add_allowed_certificate_public_key`, and `clear_allowed_certificate_public_keys`.
+With authenticated TLS, configure MPC peers through the server certificate
+allowlist APIs and external clients through the client certificate allowlist
+APIs. Each negotiated ALPN role is checked against its own allowlist, and an
+empty allowlist rejects every peer claiming that role. Callers must choose the
+role-specific server or client API; the ambiguous generic trust APIs have been
+removed.
+Configure trust on both endpoints. With one trusted server, address-only
+connections pin its key. With multiple servers, select the destination with
+`connect_as_server_with_expected_public_key` or
+`connect_as_client_with_expected_public_key`. The selected key must also be
+on the server allowlist. Once consensus begins, new client identities cannot
+join. Reconnecting with an agreed certificate preserves the logical client ID.
 
 ## Architecture
 

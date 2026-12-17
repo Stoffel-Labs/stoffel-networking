@@ -239,7 +239,7 @@ pub type StoffelSendCallback = Option<extern "C" fn(result: c_int, user_data: *m
 #[unsafe(no_mangle)]
 pub extern "C" fn stoffelnet_runtime_new() -> StoffelRuntimeHandle {
     match RuntimeHandle::new() {
-        Ok(handle) => Box::into_raw(Box::new(handle)) as StoffelRuntimeHandle,
+        Ok(handle) => Arc::into_raw(Arc::new(handle)) as StoffelRuntimeHandle,
         Err(e) => {
             set_last_error(e);
             std::ptr::null_mut()
@@ -256,12 +256,13 @@ pub extern "C" fn stoffelnet_runtime_new() -> StoffelRuntimeHandle {
 /// # Safety
 ///
 /// The handle must not be used after this function is called.
-/// Any async operations using this runtime should be cancelled first.
+/// Release the caller's reference exactly once, after all calls using this
+/// raw handle have returned. Managers retain their own runtime references.
 #[unsafe(no_mangle)]
 pub extern "C" fn stoffelnet_runtime_destroy(runtime: StoffelRuntimeHandle) {
     if !runtime.is_null() {
         unsafe {
-            let _ = Box::from_raw(runtime as *mut RuntimeHandle);
+            drop(Arc::from_raw(runtime as *const RuntimeHandle));
         }
     }
 }
@@ -448,7 +449,7 @@ pub extern "C" fn stoffelnet_node_party_id(node: StoffelNodeHandle) -> u64 {
 ///
 /// # Safety
 ///
-/// - The runtime handle must be valid
+/// - Keep the runtime handle valid until this call returns.
 /// - The bind_address must be a valid null-terminated C string
 /// - The returned handle must be freed with `stoffelnet_manager_destroy`
 #[unsafe(no_mangle)]
@@ -500,16 +501,13 @@ pub extern "C" fn stoffelnet_manager_new(
         return std::ptr::null_mut();
     }
 
-    // Wrap in Arc for thread-safe sharing
-    let runtime_arc = unsafe {
-        // Create a new Arc from the raw pointer
-        // We need to be careful here - we're creating a new Arc that doesn't own the data
-        // This is safe because we're using the runtime reference, not taking ownership
-        Arc::from_raw(runtime as *const RuntimeHandle)
+    // The caller retains the reference returned by runtime_new. Acquire a
+    // separate strong reference for each successfully constructed manager.
+    let runtime_arc_clone = unsafe {
+        let ptr = runtime as *const RuntimeHandle;
+        Arc::increment_strong_count(ptr);
+        Arc::from_raw(ptr)
     };
-    // Immediately forget the Arc to prevent double-free
-    let runtime_arc_clone = Arc::clone(&runtime_arc);
-    std::mem::forget(runtime_arc);
 
     let handle = NetworkManagerHandle {
         manager: Arc::new(Mutex::new(manager)),
@@ -1731,6 +1729,25 @@ mod tests {
         assert!(!runtime.is_null());
 
         stoffelnet_runtime_destroy(runtime);
+    }
+
+    #[test]
+    fn managers_retain_runtime_after_caller_releases_handle() {
+        let runtime = stoffelnet_runtime_new();
+        assert!(!runtime.is_null());
+        let addr = CString::new("127.0.0.1:0").unwrap();
+        let first = stoffelnet_manager_new(runtime, addr.as_ptr(), 1);
+        let second = stoffelnet_manager_new(runtime, addr.as_ptr(), 2);
+        assert!(!first.is_null() && !second.is_null());
+        let owner = unsafe { &*(second as *const NetworkManagerHandle) };
+        let weak = Arc::downgrade(&owner.runtime);
+        assert_eq!(weak.strong_count(), 3);
+        stoffelnet_runtime_destroy(runtime);
+        stoffelnet_manager_destroy(first);
+        assert_eq!(weak.strong_count(), 1);
+        assert_eq!(owner.runtime.block_on(async { 42 }), 42);
+        stoffelnet_manager_destroy(second);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

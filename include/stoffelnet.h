@@ -141,7 +141,8 @@ void stoffelnet_clear_error(void);
 StoffelTokioRuntimeHandle stoffelnet_runtime_new(void);
 
 /**
- * Destroys a tokio runtime
+ * Release the caller reference once all calls using the raw handle return.
+ * Managers retain independent references until destroyed.
  * @param runtime Handle to the runtime to destroy
  */
 void stoffelnet_runtime_destroy(StoffelTokioRuntimeHandle runtime);

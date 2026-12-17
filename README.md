@@ -139,9 +139,12 @@ APIs. Each negotiated ALPN role is checked against its own allowlist, and an
 empty allowlist rejects every peer claiming that role. Callers must choose the
 role-specific server or client API; the ambiguous generic trust APIs have been
 removed.
-Trust must be configured on both endpoints. Target-aware server connection
-methods also pin the exact requested key, preventing another server-authorized
-peer from impersonating it.
+Configure trust on both endpoints. With one trusted server, address-only
+connections pin its key. With multiple servers, select the destination with
+`connect_as_server_with_expected_public_key` or
+`connect_as_client_with_expected_public_key`. The selected key must also be
+on the server allowlist. Once consensus begins, new client identities cannot
+join. Reconnecting with an agreed certificate preserves the logical client ID.
 
 ## Architecture
 

@@ -1559,7 +1559,7 @@ impl QuicNetworkManager {
     /// Gets all client connections (external clients connected to this server)
     pub fn get_all_client_connections(&self) -> Vec<(ClientId, Arc<dyn PeerConnection>)> {
         let sorted = self.get_sorted_client_keys();
-        if sorted.is_empty() {
+        if sorted.is_empty() && self.verified_ordering().is_none() {
             return self
                 .client_connections
                 .iter()
@@ -1828,6 +1828,26 @@ impl QuicNetworkManager {
         role: ClientType,
         expected_public_key: Option<NodePublicKey>,
     ) -> Result<ClientConfig, String> {
+        // A roster authenticates membership, but only an exact pin identifies
+        // the intended destination. A singleton roster is unambiguous.
+        let expected_public_key = if self.network_config.peer_authentication.is_required()
+            && expected_public_key.is_none()
+        {
+            let mut keys = self.allowed_server_public_keys.iter();
+            let key = keys
+                .next()
+                .ok_or("no trusted peer certificate public keys are configured")?
+                .key()
+                .clone();
+            if keys.next().is_some() {
+                return Err(
+                    "multiple trusted servers: specify the expected certificate public key".into(),
+                );
+            }
+            Some(key)
+        } else {
+            expected_public_key
+        };
         Self::create_authenticated_client_config(
             role,
             self.local_cert_der.as_deref(),
@@ -2202,6 +2222,15 @@ impl QuicNetworkManager {
     }
 
     fn resolve_client_transport_id(&self, client_id: ClientId) -> Option<ClientId> {
+        // Once consensus completes, a missing slot stays disconnected.
+        // Never reinterpret it as a transport ID or shift another client into it.
+        if let Some(ordering) = self.verified_ordering() {
+            let key = ordering.client_key(client_id)?;
+            let id = key.derive_id();
+            return (self.client_public_keys.get(&id)?.value() == key
+                && self.client_connections.contains_key(&id))
+            .then_some(id);
+        }
         let sorted = self.get_sorted_client_keys();
         if let Some(key) = sorted.get(client_id) {
             let derived_id = key.derive_id();
@@ -2244,10 +2273,28 @@ impl QuicNetworkManager {
         &mut self,
         address: SocketAddr,
     ) -> Result<Arc<dyn PeerConnection>, String> {
+        self.connect_as_client_inner(address, None).await
+    }
+
+    /// Connect as a client to one specific member of a trusted server roster.
+    pub async fn connect_as_client_with_expected_public_key(
+        &mut self,
+        address: SocketAddr,
+        key: &NodePublicKey,
+    ) -> Result<Arc<dyn PeerConnection>, String> {
+        self.connect_as_client_inner(address, Some(key.clone()))
+            .await
+    }
+
+    async fn connect_as_client_inner(
+        &mut self,
+        address: SocketAddr,
+        expected: Option<NodePublicKey>,
+    ) -> Result<Arc<dyn PeerConnection>, String> {
         self.ensure_client_endpoint(ClientType::Client).await?;
         self.ensure_loopback_installed().await;
 
-        let client_config = self.create_outbound_client_config(ClientType::Client, None)?;
+        let client_config = self.create_outbound_client_config(ClientType::Client, expected)?;
         let endpoint = self.endpoint.as_ref().unwrap();
         let connection = endpoint
             .connect_with(client_config, address, "localhost")
@@ -3005,7 +3052,12 @@ impl QuicNetworkManager {
         // Store agent for potential later use
         self.pending_ice_agents.insert(target_party_id, ice_agent);
 
-        let client_config = self.create_outbound_client_config(ClientType::Server, None)?;
+        let expected = if self.network_config.peer_authentication.is_required() {
+            Some(self.trusted_public_key_for_peer_id(target_party_id)?)
+        } else {
+            None
+        };
+        let client_config = self.create_outbound_client_config(ClientType::Server, expected)?;
         let endpoint = self
             .endpoint
             .as_ref()
@@ -3206,6 +3258,9 @@ impl QuicNetworkManager {
 
     /// Returns a sorted list of all client public keys.
     pub fn get_sorted_client_keys(&self) -> Vec<NodePublicKey> {
+        if let Some(ordering) = self.verified_ordering() {
+            return ordering.client_keys().to_vec();
+        }
         let mut keys: Vec<NodePublicKey> = self
             .client_public_keys
             .iter()
@@ -3217,7 +3272,10 @@ impl QuicNetworkManager {
 
     /// Computes BLAKE3 digest of the sorted client public key list.
     pub fn compute_client_list_digest(&self) -> Vec<u8> {
-        let sorted = self.get_sorted_client_keys();
+        Self::client_digest(&self.get_sorted_client_keys())
+    }
+
+    fn client_digest(sorted: &[NodePublicKey]) -> Vec<u8> {
         let raw: Vec<Vec<u8>> = sorted.iter().map(|k| k.0.clone()).collect();
         let serialized = bincode::serialize(&raw).expect("serialization should not fail");
         blake3::hash(&serialized).as_bytes().to_vec()
@@ -3323,7 +3381,7 @@ impl QuicNetworkManager {
                 )));
             }
         }
-        let local_digest = self.compute_client_list_digest();
+        let local_digest = Self::client_digest(&client_keys);
         let local_node_digest = self.compute_node_list_digest();
 
         debug!(
@@ -3621,6 +3679,21 @@ impl NetworkManager for QuicNetworkManager {
 
             match connection_role {
                 ClientType::Client => {
+                    if self
+                        .consensus_started
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        // Additional streams may only reuse an agreed identity.
+                        let known = self.verified_ordering().is_some_and(|ordering| {
+                            peer_public_key
+                                .as_ref()
+                                .is_some_and(|key| ordering.client_id_for_client(key).is_some())
+                        });
+                        if !known {
+                            connection.close(0u32.into(), b"client roster closed");
+                            return Err("client roster closed for consensus".into());
+                        }
+                    }
                     // Client connection identified via ALPN
                     info!(
                         "Accepted client connection from {} with derived ID {}",
@@ -3905,7 +3978,7 @@ impl Network for QuicNetworkManager {
 
     fn clients(&self) -> Vec<ClientId> {
         let sorted = self.get_sorted_client_keys();
-        if sorted.is_empty() {
+        if sorted.is_empty() && self.verified_ordering().is_none() {
             return self.client_ids.iter().map(|entry| *entry.key()).collect();
         }
         (0..sorted.len()).collect()
@@ -6597,6 +6670,42 @@ mod tests {
 
         // Second call should be a no-op (already started)
         manager.maybe_start_consensus();
+    }
+
+    #[tokio::test]
+    async fn multi_server_roster_requires_destination_pin() {
+        ensure_crypto_provider();
+        let mut manager = QuicNetworkManager::new();
+        manager.set_allowed_server_certificate_public_keys(vec![
+            NodePublicKey(vec![1]),
+            NodePublicKey(vec![2]),
+        ]);
+        for role in [ClientType::Client, ClientType::Server] {
+            assert!(matches!(manager.create_outbound_client_config(role, None),
+                Err(reason) if reason.contains("multiple trusted servers")));
+        }
+    }
+
+    #[tokio::test]
+    async fn verified_client_slots_survive_churn() {
+        ensure_crypto_provider();
+        let manager = QuicNetworkManager::new();
+        let key = NodePublicKey(vec![9]);
+        let id = key.derive_id();
+        manager.client_public_keys.insert(id, key.clone());
+        manager.client_connections.insert(id, vec![]);
+        *manager.verified_ordering.lock().unwrap() = Some(VerifiedOrdering::new(vec![], vec![key]));
+        let digest = manager.compute_client_list_digest();
+        manager.client_public_keys.insert(1, NodePublicKey(vec![1]));
+        manager.client_connections.insert(1, vec![]);
+        assert_eq!(manager.clients(), vec![0]);
+        assert_eq!(manager.resolve_client_transport_id(0), Some(id));
+        assert_eq!(manager.resolve_client_transport_id(1), None);
+        manager.client_connections.remove(&id);
+        manager.client_public_keys.remove(&id);
+        manager.client_connections.insert(0, vec![]);
+        assert_eq!(manager.resolve_client_transport_id(0), None);
+        assert_eq!(manager.compute_client_list_digest(), digest);
     }
 
     #[tokio::test]
